@@ -58,6 +58,11 @@ from pix_mclass.unet import (
     _normalize_input_shape,
     _resolve_level_downscale,
     _resolve_kernel_size,
+    resolve_z_margin,
+    get_z_contractions,
+    _distribute_z_margin,
+    _n_encoder_ops,
+    _z_costs,
 )
 
 
@@ -594,6 +599,39 @@ class TestKernelSizeCap(unittest.TestCase):
             # XY axes can still be 3 or 5
             self.assertIn(ks[1], (1, 3, 5), msg=f"{name} bad ker[1]={ks[1]}")
 
+    def test_kernel_radius_never_exceeds_feature_map_size(self):
+        """Compares kernels to the actual size of the input of each convolution, along each axis"""
+        configs = [((y, x), "same") for y in (1, 2, 3, 6, 16, 64) for x in (1, 5, 32)]
+        configs += [((z, y, x), pad) for z in (1, 2, 3, 4, 6, 8) for y, x in ((1, 16), (4, 6), (32, 2)) for pad in ("same", "valid")]
+        for shape, z_padding in configs:
+            with self.subTest(shape=shape, z_padding=z_padding):
+                tridim = len(shape) == 3
+                model = get_model("unet", n_classes=3, tridimensional_mode=tridim, input_shape=shape, n_downsampling=3,
+                                  filters=16, filters_min=8, normalization="no_norm", z_padding=z_padding)
+                margin = resolve_z_margin(None, 3, shape[0]) if z_padding == "valid" else 0
+                convs = [l for l in model.layers if type(l).__name__ in ("Conv2D", "Conv3D")]
+                x = np.zeros((1,) + ((shape[0] + 2 * margin,) + shape[1:] if tridim else shape) + (1,), "float32")
+                probe = tf.keras.Model(model.input, [l.input for l in convs])
+                values = [tuple(v.shape[1:-1]) for v in probe(x)]
+                self.assertEqual(model(x).shape[1:-1], shape)
+                for l, size in zip(convs, values):
+                    for k, s in zip(l.kernel_size, size):
+                        self.assertLessEqual(k // 2, s - 1, f"{l.name}: kernel {l.kernel_size}, size: {size}")
+
+    def test_level_without_downsampling(self):
+        """Shapes that cannot be divided by two at each level: remaining levels keep the same size"""
+        for shape, down in (((100, 100), 4), ((60, 25), 4), ((1, 30, 30), 4)):
+            for maxpool in (False, True):
+                for normalization in ("no_norm", "wgn"):
+                    with self.subTest(shape=shape, maxpool=maxpool, normalization=normalization):
+                        model = get_model("unet", n_classes=3, tridimensional_mode=len(shape) == 3, input_shape=shape, n_downsampling=down,
+                                          filters=16, filters_min=8, normalization=normalization, maxpool=maxpool)
+                        out = model(np.random.default_rng(0).random((1,) + shape + (1,), "float32"))
+                        self.assertEqual(tuple(out.shape), (1,) + shape + (3,))
+                        with tf.GradientTape() as tape: # all layers are connected
+                            loss = tf.reduce_mean(model(np.random.default_rng(0).random((1,) + shape + (1,), "float32"))[..., 0])
+                        self.assertTrue(all(g is not None for g in tape.gradient(loss, model.trainable_variables)))
+
     def test_3d_tiny_z_forces_kernel_1(self):
         # Z=2 forces kernel along Z to 1 everywhere
         model = get_model(
@@ -959,6 +997,171 @@ class TestTemperedFocalCrossEntropySparse(unittest.TestCase):
         ])
         per_class = [float(loss_func(y_true[i:i + 1], y_pred[i:i + 1]).numpy()) for i in range(self.N_CLASSES)]
         np.testing.assert_allclose(per_class, per_class[0], rtol=1e-5, atol=1e-6)
+
+
+class TestSeparablePooling(unittest.TestCase):
+    def test_same_as_2d_pooling(self):
+        from pix_mclass.window_group_norm import _avg_pool2d_separable
+        x = tf.constant(np.random.default_rng(0).normal(size=(2, 13, 16, 3)), dtype="float32")
+        for window in [(1, 1), (5, 1), (4, 7), (13, 16), (32, 32)]:
+            expected = tf.nn.avg_pool2d(x, ksize=window, strides=1, padding="SAME")
+            np.testing.assert_allclose(_avg_pool2d_separable(x, window), expected, atol=1e-5, err_msg=str(window))
+
+
+class TestValidZ(unittest.TestCase):
+    """z_padding = "valid": no padding along the Z-axis"""
+
+    @staticmethod
+    def _model(z_margin=None, n_downsampling=2, tile=(5, 16, 16), **kwargs):
+        params = dict(n_classes=3, filters=16, filters_min=4, n_downsampling=n_downsampling,
+                      tridimensional_mode=True, input_shape=tile, z_padding="valid", z_margin=z_margin)
+        params.update(kwargs)
+        return get_model("unet", **params)
+
+    def test_z_contractions(self):
+        for z, n, expected in [(1, 4, [1, 1, 1, 1]), (2, 4, [2, 1, 1, 1]), (4, 4, [2, 2, 1, 1]), (6, 4, [3, 2, 1, 1]), (9, 3, [3, 3, 1]),
+                               (12, 3, [3, 2, 2]), (16, 4, [2, 2, 2, 2]), (5, 3, [1, 1, 1]), (10, 3, [2, 1, 1]), (16, 2, [2, 2]), (None, 2, [1, 1]), (0, 2, [1, 1])]:
+            self.assertEqual(get_z_contractions(z, n), expected)
+
+    def test_single_plane_at_feature_level(self):
+        for z, n_down in ((1, 2), (2, 3), (4, 4), (6, 3), (9, 2), (12, 3), (16, 4)):
+            for margin in (1, 2, 3, 5):
+                for maxpool in (False, True):
+                    with self.subTest(z=z, n_down=n_down, margin=margin, maxpool=maxpool):
+                        model = self._model(margin, n_down, tile=(z, 16, 16), maxpool=maxpool, normalization="no_norm")
+                        probe = tf.keras.Model(model.input, [model.get_layer("features_op1").output, model.output])
+                        features, out = probe(np.zeros((1, z + 2 * margin, 16, 16, 1), "float32"))
+                        self.assertEqual(features.shape[1], 1)
+                        self.assertEqual(tuple(out.shape), (1, z, 16, 16, 3))
+
+    def test_all_margins(self):
+        """any margin can be reached"""
+        for z, n_down in ((1, 1), (4, 2), (9, 2), (18, 3), (81, 4), (16, 5)):
+            costs = _z_costs(get_z_contractions(z, n_down))
+            n_ops = [_n_encoder_ops(l, n_down) for l in range(n_down + 1)]
+            max_margin = sum(n * c for n, c in zip(n_ops, costs))
+            for m in list(range(1, min(max_margin, 20) + 1)) + [max_margin - 1, max_margin]:
+                n_convs = _distribute_z_margin(resolve_z_margin(m, n_down, z), costs, n_ops)
+                self.assertEqual(sum(n * c for n, c in zip(n_convs, costs)), m)
+            with self.assertRaises(ValueError):
+                resolve_z_margin(max_margin + 1, n_down, z)
+
+    def test_output_shape(self):
+        for n_down, margin, kw in [(1, 1, {}), (2, None, {}), (2, 6, {}), (3, None, {"maxpool": True}), (3, 9, {}),
+                                   (2, 2, {"skip_omit": [0]}), (2, 5, {"maxpool": True, "n_inputs": 2})]:
+            for tile_z in (1, 4, 5, 6):
+                with self.subTest(n_down=n_down, margin=margin, tile_z=tile_z, **kw):
+                    contraction = _z_costs(get_z_contractions(tile_z, n_down))[-1]
+                    m = 2 if margin is None else margin
+                    model = self._model(margin, n_down, tile=(tile_z, 16, 16), **kw)
+                    for z in (contraction, 3 * contraction): # any multiple of contraction
+                        x = np.zeros((1, z + 2 * m, 16, 16, 1), "float32")
+                        out = model([x] * kw["n_inputs"] if "n_inputs" in kw else x)
+                        self.assertEqual(tuple(out.shape), (1, z, 16, 16, 3))
+
+    def test_plane_depends_only_on_margin(self):
+        """prediction of a block of planes does not depend on the number of planes, but depends on planes up to z_margin"""
+        rng = np.random.default_rng(0)
+        for norm, tile_z, margin, maxpool in (("wgn", 1, 3, False), ("batch_norm", 1, 3, False), ("wgn", 4, 3, False), ("wgn", 4, 5, True), ("no_norm", 4, 7, False),
+                                              ("wgn", 6, 4, False), ("no_norm", 6, 2, True), ("wgn", 3, 2, False), ("wgn", 3, 5, False)):
+            with self.subTest(norm=norm, tile_z=tile_z, margin=margin, maxpool=maxpool):
+                model = self._model(margin, normalization=norm, tile=(tile_z, 16, 16), maxpool=maxpool)
+                n_blocks = 3
+                x = rng.normal(size=(1, n_blocks * tile_z + 2 * margin, 16, 16, 1)).astype("float32")
+                full = model(x, training=False).numpy()
+                self.assertEqual(full.shape[1], n_blocks * tile_z)
+                for b in range(n_blocks):
+                    z = b * tile_z
+                    np.testing.assert_allclose(model(x[:, z:z + tile_z + 2 * margin], training=False).numpy()[0], full[0, z:z + tile_z], atol=1e-5)
+                for plane, block, sl in ((0, 0, slice(1, None)), (-1, -1, slice(0, -1))): # first / last planes: only used by first / last block
+                    x2 = x.copy()
+                    x2[:, plane] += 5
+                    diff = np.abs(model(x2, training=False).numpy() - full).max(axis=(0, 2, 3, 4)).reshape(n_blocks, tile_z).max(axis=1)
+                    self.assertGreater(diff[block], 1e-7)
+                    self.assertLess(diff[sl].max(), 1e-5)
+
+    def test_residuals_are_aligned(self):
+        """planes of the residuals after crop correspond to the planes of the decoder"""
+        for tile_z, margin, maxpool in ((4, 3, False), (4, 7, True), (6, 5, False), (9, 8, False), (1, 4, False)):
+            with self.subTest(tile_z=tile_z, margin=margin, maxpool=maxpool):
+                model = self._model(margin, tile=(tile_z, 16, 16), maxpool=maxpool, normalization="no_norm")
+                z = 2 * tile_z
+                concat = [l for l in model.layers if l.name.endswith("_resConcat")]
+                self.assertEqual(len(concat), 2)
+                res = tf.keras.Model(model.input, [l.input[0] for l in concat] + [l.input[1] for l in concat])
+                size = z + 2 * margin
+                x = tf.Variable(np.random.default_rng(0).normal(size=(1, size, 16, 16, 1)).astype("float32"))
+                shapes = [o.shape for o in res(x)]
+                for i in range(2):
+                    self.assertEqual(shapes[i][1], shapes[i + 2][1])
+                    with tf.GradientTape() as tape:
+                        r = res(x)[i]
+                        n = r.shape[1]
+                        loss = tf.reduce_sum(r[:, 0]) # first plane
+                    g = np.abs(tape.gradient(loss, x).numpy()).max(axis=(0, 2, 3, 4))
+                    used = np.flatnonzero(g > 0)
+                    # planes used by the first plane are centered on the corresponding block of planes
+                    self.assertAlmostEqual((used[0] + used[-1]) / 2, margin + (z / n - 1) / 2)
+
+    def test_yx_same_padding(self):
+        """convolutions with valid padding along Z are equivalent to same padding far from Z borders"""
+        for maxpool in (False, True):
+            with self.subTest(maxpool=maxpool):
+                valid = self._model(6, normalization="no_norm", maxpool=maxpool, tile=(1, 16, 16))
+                self.assertFalse(any(l.padding == "same" and l.kernel_size[0] > 1 for l in valid.layers if isinstance(l, tf.keras.layers.Conv3D)))
+                x = np.random.default_rng(0).normal(size=(1, 13, 16, 16, 1)).astype("float32")
+                out = valid(x).numpy()
+                # same convolutions with padding = same
+                for l in valid.layers:
+                    if l.name.endswith("_pad") or not isinstance(l, tf.keras.layers.Conv3D) or l.padding != "valid":
+                        continue
+                    pad = valid.get_layer(l.name + "_pad")
+                    y = np.random.default_rng(1).normal(size=(1, 5, 8, 8, l.kernel.shape[-2])).astype("float32")
+                    same = tf.nn.conv3d(y, l.kernel, (1,) + tuple(l.strides) + (1,), "SAME") + l.bias
+                    act = l.activation(same)
+                    np.testing.assert_allclose(l(pad(y)), act[:, 1:-1], atol=1e-5)
+                self.assertEqual(out.shape, (1, 1, 16, 16, 3))
+
+    def test_invalid_arguments(self):
+        with self.assertRaises(ValueError):
+            self._model(7, 2, tile=(1, 16, 16))
+        with self.assertRaises(ValueError):
+            self._model(0, 2)
+        with self.assertRaises(ValueError):
+            get_model("unet", n_classes=3, z_padding="valid")
+
+    def test_odd_z_same_padding(self):
+        """number of planes that cannot be divided by 2: no crash at skip connections"""
+        for z in (5, 6, 7):
+            model = get_model("unet", n_classes=3, filters=16, filters_min=4, n_downsampling=2, tridimensional_mode=True, input_shape=(z, 16, 16))
+            self.assertEqual(tuple(model(np.zeros((1, z, 16, 16, 1), "float32")).shape), (1, z, 16, 16, 3))
+
+    @unittest.skipIf(DatasetIO is object, "dataset_iterator is required")
+    def test_iterator(self):
+        from dataset_iterator.datasetIO.dictDatasetIO import DictDatasetIO
+        rng = np.random.default_rng(0)
+        shape, margin = (3, 6, 32, 32), 2
+        labels = rng.integers(0, 4, size=shape)  # 0 = not annotated
+        ds = DictDatasetIO({"/raw": labels.astype("float32"), "/classes": labels.astype("int32")})
+        for tiling in (None, dict(tile_shape=(4, 16, 16), n_tiles=3, zoom_probability=0, perform_augmentation=True)):
+            with self.subTest(tiling=tiling):
+                it = get_iterator(ds, None, input_channel_keywords="/raw", class_keyword="/classes", batch_size=3,
+                                  tiling_parameters=tiling, tridimensional_mode=True, z_margin=margin, shuffle=False)
+                for i in range(len(it)):
+                    x, y = it[i]
+                    self.assertEqual(x.shape[1], y.shape[1] + 2 * margin)
+                    if tiling is not None:
+                        self.assertEqual(y.shape[1:4], (4, 16, 16))
+                    # image contains the labels: must be aligned with outputs
+                    center = x[:, margin:-margin, ..., 0]
+                    annotated = y[..., 1] > 0
+                    np.testing.assert_array_equal(y[..., 0][annotated], center[annotated] - 1)
+                    # planes added on borders of the image are copies of the first / last plane and not annotated
+                    if tiling is None:
+                        np.testing.assert_array_equal(annotated, center > 0)
+                        for p in range(margin):
+                            np.testing.assert_array_equal(x[:, p], x[:, margin])
+                            np.testing.assert_array_equal(x[:, -1 - p], x[:, -1 - margin])
 
 
 if __name__ == "__main__":  # pragma: no cover
