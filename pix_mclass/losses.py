@@ -14,7 +14,7 @@ def get_class_counts(dataset, channel_keyword:str= "classes"):
     sum = np.sum(histo)
     if sum == 0:
         warnings.warn(f"no pixels are annotated in dataset: {dataset}")
-        return np.zeros_like(histo)
+        return np.zeros_like(histo), bck_count
     if np.any(histo == 0):
         idx = np.nonzero(histo==0)
         warnings.warn(f"classes {list(idx[0])} have no annotated pixels on dataset: {dataset}")

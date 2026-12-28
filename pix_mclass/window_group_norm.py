@@ -43,12 +43,26 @@ def get_group_norm_groups(num_channels:int, target:int=32, min_per_group:int=4, 
         )
     return 1
 
+def _avg_pool2d_separable(x, window):
+    """2D box-average pooling (SAME, stride 1) as two successive 1D poolings.
+
+    Strictly equivalent to a single 2D pooling (SAME averages over valid elements only, whose count is the
+    product of the counts along each axis) but cost per pixel is ky + kx instead of ky * kx: windows used by
+    WindowGroupNormalization are usually as large as the training tile.
+    """
+    ky, kx = window
+    if ky > 1:
+        x = tf.nn.avg_pool2d(x, ksize=[ky, 1], strides=[1, 1], padding='SAME')
+    if kx > 1:
+        x = tf.nn.avg_pool2d(x, ksize=[1, kx], strides=[1, 1], padding='SAME')
+    return x
+
 def _avg_pool3d_via_2d(x, window):
     """3D box-average pooling (SAME) implemented with only avg_pool2d.
 
     Uses one reshape to fold Y,X together so Z can be pooled with a
     (kz, 1) 2D kernel, then one reshape to fold B,Z together so Y,X can
-    be pooled with a (ky, kx) 2D kernel. Both reshapes only merge/split
+    be pooled with separable (ky, 1) and (1, kx) 2D kernels. Both reshapes only merge/split
     already-contiguous axes (no axis permutation), so they're metadata-only
     — no data copy, unlike a transpose.
     """
@@ -69,7 +83,7 @@ def _avg_pool3d_via_2d(x, window):
     # contiguous reshape, no transpose: (B, Z, Y*X, C) -> (B*Z, Y, X, C)
     x_r = tf.reshape(x_r, [B * Z, Y, X, C])
     if ky > 1 or kx > 1:
-        x_r = tf.nn.avg_pool2d(x_r, ksize=[ky, kx], strides=[1, 1], padding='SAME')
+        x_r = _avg_pool2d_separable(x_r, (ky, kx))
 
     # reshape out: (B*Z, Y, X, C) -> (B, Z, Y, X, C)
     return tf.reshape(x_r, [B, Z, Y, X, C])
@@ -219,7 +233,7 @@ class WindowGroupNormalization(tf.keras.layers.Layer):
             if self._tridim:
                 pooled = _avg_pool3d_via_2d(stacked, effective_window)
             else:
-                pooled  = tf.nn.avg_pool2d(stacked,  ksize=effective_window, strides=[1, 1], padding='SAME')
+                pooled  = _avg_pool2d_separable(stacked, effective_window)
             m_ch, ms_ch = tf.split(pooled, 2, axis=-1)
 
             # Reduce_mean over global axes (broadcast back via keepdims=True).

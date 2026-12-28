@@ -1,3 +1,4 @@
+import itertools
 import sys
 
 from tensorflow.keras.layers import (
@@ -6,6 +7,7 @@ from tensorflow.keras.layers import (
     MaxPool2D, MaxPool3D,
     Conv2DTranspose, Conv3DTranspose,
     Concatenate, BatchNormalization, Activation,
+    Cropping3D, ZeroPadding3D,
 )
 from tensorflow.keras.models import Model
 import keras.backend as K
@@ -117,9 +119,10 @@ def _resolve_level_downscale(current_shape, n_spatial_dims:int, default:int=2):
 
     ``current_shape`` is a mutable list of length ``n_spatial_dims`` whose
     entries are either an int (constrained axis size) or ``None`` (unconstrained).
-    For each constrained axis whose size is below ``default`` the per-axis
-    downscale is forced to 1; otherwise it is ``default`` and the axis size is
-    floor-divided in place. Returns ``default`` (int) when all axes downsample
+    For each constrained axis whose size cannot be divided by ``default`` (too
+    small, or not a multiple: skip connections would not have the same size as
+    the up-sampled tensor) the per-axis downscale is forced to 1; otherwise it
+    is ``default`` and the axis size is divided in place. Returns ``default`` (int) when all axes downsample
     by ``default``, otherwise a tuple of length ``n_spatial_dims``.
     """
     if current_shape is None:
@@ -129,7 +132,7 @@ def _resolve_level_downscale(current_shape, n_spatial_dims:int, default:int=2):
         sz = current_shape[ax]
         if sz is None:
             ds.append(default)
-        elif sz >= default:
+        elif sz >= default and sz % default == 0:
             ds.append(default)
             current_shape[ax] = sz // default
         else:
@@ -188,6 +191,113 @@ def _resolve_kernel_size(target_kernel, current_shape, n_spatial_dims:int):
     return tuple(per_axis)
 
 
+def get_z_contractions(z_size, n_downsampling:int):
+    """Contraction along Z (1, 2 or 3) of each level of a network with valid padding along Z (see ``get_model``).
+
+    Contractions are chosen so that there is a single plane at feature level, and are performed at the first levels
+    (largest first) to limit memory footprint. If ``z_size`` is not a product of at most ``n_downsampling`` factors 2 and 3,
+    several planes remain at feature level: z_size / product(contractions).
+    ``z_size``: number of predicted planes. None or 0: unknown, no contraction.
+    """
+    factors = []
+    if z_size:
+        for f in (3, 2):
+            while z_size % f == 0 and len(factors) < n_downsampling:
+                factors.append(f)
+                z_size //= f
+    return factors + [1] * (n_downsampling - len(factors))
+
+
+def resolve_z_margin(z_margin, n_downsampling:int, z_size=None):
+    """Number of planes lost on each side along Z by a network with valid padding along Z (see ``get_model``).
+
+    A convolution with a Z-extent costs as many planes as the contraction performed by the previous levels.
+    Default (None): 2
+    """
+    costs = _z_costs(get_z_contractions(z_size, n_downsampling))
+    max_margin = sum(_n_encoder_ops(l, n_downsampling) * c for l, c in enumerate(costs))
+    z_margin = 2 if z_margin is None else int(z_margin)
+    if not 1 <= z_margin <= max_margin:
+        raise ValueError(f"z_margin must be in range [1, {max_margin}] for a network with {n_downsampling} downsampling(s) and {z_size} predicted planes, got {z_margin}")
+    return z_margin
+
+
+def _n_encoder_ops(level:int, n_downsampling:int):
+    """Number of convolutions of an encoder level, or of the bottleneck (level = n_downsampling)"""
+    return 3 if 1 < level < n_downsampling else 2
+
+
+def _z_costs(z_contractions):
+    """Number of input planes that correspond to one plane at each level, bottleneck included"""
+    costs = [1]
+    for c in z_contractions:
+        costs.append(costs[-1] * c)
+    return costs
+
+
+def _distribute_z_margin(z_margin:int, costs, n_ops):
+    """Number of convolutions with a Z-extent at each level, so that exactly ``z_margin`` planes are lost on each side.
+
+    Among all possibilities: convolutions are performed at as many levels as possible, then with as few convolutions as
+    possible, then at the deepest levels.
+    """
+    best, best_score = None, None
+    for n_convs in itertools.product(*[range(min(n, z_margin // c) + 1) for n, c in zip(n_ops, costs)]):
+        if sum(n * c for n, c in zip(n_convs, costs)) == z_margin:
+            score = (sum(n > 0 for n in n_convs), -sum(n_convs), n_convs[::-1])
+            if best is None or score > best_score:
+                best, best_score = n_convs, score
+    assert best is not None, f"z_margin={z_margin} cannot be reached"
+    return best
+
+
+def _set_valid_z_kernels(blocks, z_contractions, z_margin:int):
+    """Set, in place, Z-extent of the kernels so that exactly ``z_margin`` planes are lost on each side.
+
+    ``blocks``: settings of the encoder levels followed by those of the bottleneck. A convolution with a Z-extent loses one plane
+    on each side: its kernel size is 3 along Z, or stride + 2 if it performs the contraction. Without Z-extent, kernel size is
+    equal to stride so that all planes are used and none is lost.
+    """
+    n_convs = _distribute_z_margin(z_margin, _z_costs(z_contractions), [len(b) for b in blocks])
+    for block, n_conv in zip(blocks, n_convs):
+        for i, op in enumerate(block):
+            _, ky, kx = _ds_per_axis(op["kernel_size"], 3)
+            op["kernel_size"] = (_z_stride(op) + (2 if i < n_conv else 0), ky, kx)
+            op["z_valid"] = True
+
+
+def _z_stride(op):
+    """Stride along Z of the convolution"""
+    return 1 if op.get("maxpool", False) else _ds_per_axis(op.get("downscale", 1), 3)[0]
+
+
+def _z_loss(ops):
+    """Number of planes lost on each side by successive convolutions of the same level with valid padding along Z"""
+    return sum((op["kernel_size"][0] - _z_stride(op)) // 2 for op in ops if op.get("z_valid", False))
+
+
+def _z_crops(encoder_settings, feature_settings):
+    """Number of planes to remove on each side of the residual of each level, so that they correspond to the planes of the decoder"""
+    crops = []
+    margin = _z_loss(feature_settings) # margin at the input of the next level
+    for parameters in reversed(encoder_settings):
+        margin *= _ds_per_axis(parameters[-1].get("downscale", 1), 3)[0] if any(op.get("z_valid", False) for op in parameters) else 1
+        r = _residual_op_index(parameters) + 1
+        crops.insert(0, margin + _z_loss(parameters[r:]))
+        margin += _z_loss(parameters)
+    return crops
+
+
+def _residual_op_index(parameters):
+    """Index of the operation whose output is the residual of an encoder block, -1 for the feature block (no downscale parameter).
+
+    A level whose downscale is 1 along all axes (none can be divided by two) also has a residual.
+    """
+    if "downscale" not in parameters[-1]:
+        return -1
+    return len(parameters) - 1 if parameters[-1].get("maxpool", False) else len(parameters) - 2
+
+
 def _ds_per_axis(downscale, n_spatial_dims:int):
     """Expand a downscale value (int or per-axis tuple) to a per-axis int list."""
     if isinstance(downscale, (list, tuple)):
@@ -207,7 +317,7 @@ def _window_per_axis(window_size, n_spatial_dims:int):
     return [int(window_size)] * n_spatial_dims
 
 
-def get_model(architecture_type:str, n_classes:int, n_inputs:int=1, n_input_channels:int=1, l2_reg:float=1e-4, normalization:str=None, activation:str="dscrelu32", tridimensional_mode:bool=False, input_shape=None, norm_window_size=None, norm_window_scaling:bool=True, normalization_scope:str="all", **kwargs):
+def get_model(architecture_type:str, n_classes:int, n_inputs:int=1, n_input_channels:int=1, l2_reg:float=1e-4, normalization:str=None, activation:str="dscrelu32", tridimensional_mode:bool=False, input_shape=None, norm_window_size=None, norm_window_scaling:bool=True, normalization_scope:str="all", z_padding:str="same", z_margin:int=None, **kwargs):
     """Build a segmentation model.
 
     Parameters
@@ -249,7 +359,23 @@ def get_model(architecture_type:str, n_classes:int, n_inputs:int=1, n_input_chan
           - ``"resample"``: a single norm per block, at the resolution *transition*
             (the encoder conv that feeds the down-sampling; the decoder up-conv).
           - ``"none"``: no normalization anywhere.
+    z_padding : {"same", "valid"}
+        Padding along the Z axis (3D only). With ``"valid"``, no padding is performed along Z: the output has
+        ``2 * z_margin`` planes less than the input, and each predicted plane only depends on the
+        ``z_margin`` planes located on each side of its block (planes that are contracted together), whatever the number of planes of the input.
+        Contraction along Z (1, 2 or 3 at each level) is set according to ``input_shape`` so that there is a single plane
+        at feature level, see ``get_z_contractions``: the number of predicted planes must be a multiple of the total contraction.
+        Padding along Y and X is always ``"same"``.
+        ``input_shape`` is then the shape of the **output**: the input has ``2 * z_margin`` more planes.
+    z_margin : int or None
+        Only used when ``z_padding`` is ``"valid"``: number of planes lost on each side. Convolutions with a Z-extent are
+        distributed among levels accordingly (see ``_distribute_z_margin``). ``None``: 2.
     """
+    z_valid = str(z_padding).lower() == "valid"
+    if not z_valid and str(z_padding).lower() != "same":
+        raise ValueError(f"z_padding must be either 'same' or 'valid', got {z_padding!r}")
+    if z_valid and not tridimensional_mode:
+        raise ValueError("z_padding='valid' is only available in 3D")
     # Backward compatibility: honor the legacy boolean ``batch_norm`` kwarg when
     # ``normalization`` was not given explicitly.
     legacy_batch_norm = kwargs.pop("batch_norm", None)
@@ -269,6 +395,13 @@ def get_model(architecture_type:str, n_classes:int, n_inputs:int=1, n_input_chan
         maxpool = kwargs.get("maxpool", False)
         n_spatial_dims = 3 if tridimensional_mode else 2
         current_shape = _normalize_input_shape(input_shape, n_spatial_dims)
+        if z_valid:
+            z_size = None if current_shape is None else current_shape[0]
+            z_contractions = get_z_contractions(z_size, n_downsampling)
+            z_margin = resolve_z_margin(z_margin, n_downsampling, z_size)
+            # size 1 along Z in the settings: Z-extent of kernels and contractions along Z are set separately (_set_valid_z_kernels, get_z_contractions).
+            # Statistics of WGN are computed per plane, otherwise predictions would depend on the number of planes of the input
+            current_shape = [1, None, None] if current_shape is None else [1] + current_shape[1:]
 
         # Snapshot of the spatial shape at the input of each encoder level
         # (= the output shape of the matching decoder level).
@@ -282,12 +415,14 @@ def get_model(architecture_type:str, n_classes:int, n_inputs:int=1, n_input_chan
             ker3 = _resolve_kernel_size(3, current_shape, n_spatial_dims)
             ker5 = _resolve_kernel_size(5, current_shape, n_spatial_dims)
             encoder_level = []
-            if l > 1:
+            if _n_encoder_ops(l, n_downsampling) > 2:
                 encoder_level.append({"filters":current_filters, "kernel_size":ker5})
             encoder_level.append({"filters": current_filters, "kernel_size":ker3})
             mul = 2 if l == n_downsampling-1 else 1
             level_downscale = _resolve_level_downscale(current_shape, n_spatial_dims, default=2)
-            level_downscales.append(level_downscale)
+            level_downscales.append(level_downscale) # without contraction along Z if z_valid: window of WGN is not scaled along Z
+            if z_valid:
+                level_downscale = tuple([z_contractions[l]] + _ds_per_axis(level_downscale, 3)[1:])
             encoder_level.append({"filters":current_filters * mul, "kernel_size":ker3, "downscale":level_downscale, "maxpool":maxpool})
             encoder_settings.append(encoder_level)
 
@@ -298,11 +433,17 @@ def get_model(architecture_type:str, n_classes:int, n_inputs:int=1, n_input_chan
             {"filters": filters, "kernel_size": ker5_btl},
             {"filters": filters, "kernel_size": ker3_btl},
         ]
-        print("shape at feature level: ", current_shape)
+        if z_valid:
+            _set_valid_z_kernels(encoder_settings + [feature_settings], z_contractions, z_margin)
+            z_feature = z_size // _z_costs(z_contractions)[-1] if z_size else None
+            print(f"valid padding along Z: {z_margin} planes are lost on each side. contraction along Z: {z_contractions}")
+            if z_size and z_feature > 1:
+                print(f"WARNING: {z_feature} planes at feature level: number of predicted planes ({z_size}) should be a product of at most {n_downsampling} factors 2 and 3")
+        print("shape at feature level: ", [z_feature] + current_shape[1:] if z_valid else current_shape)
         # Default WGN window = the spatial size at the feature/bottleneck level.
         # This needs a (fully) known feature-level shape, i.e. a provided input_shape;
         # otherwise the window cannot be derived and must be given explicitly.
-        if _is_wgn(normalization) and norm_window_size is None:
+        if _is_wgn(normalization) and normalization_scope not in ("none", "no_norm") and norm_window_size is None:
             if current_shape is None or any(s is None for s in current_shape):
                 raise ValueError(
                     "norm_window_size must be provided when input_shape is not (fully) provided: "
@@ -317,6 +458,7 @@ def get_model(architecture_type:str, n_classes:int, n_inputs:int=1, n_input_chan
             decoder_settings.append({
                 "filters": current_filters,
                 "kernel_size": _resolve_kernel_size(3, shape_l, n_spatial_dims),
+                "z_valid": z_valid,
             })
 
         # Scale the WGN window per level: norm_window_size is the window at the
@@ -391,6 +533,11 @@ def get_unet(n_classes, n_inputs=1, n_input_channels=1, encoder_settings = ENCOD
         residuals.append(residual)
         downsample_size.append(down_size)
     up = encoder_block(down, feature_settings, len(encoder_settings), len(encoder_settings), def_l2_reg=l2_reg, def_activation=activation, def_normalization=normalization, norm_window_size=norm_window_size, def_normalization_scope=normalization_scope, tridimensional_mode=tridimensional_mode)
+    # valid padding along Z: residuals are cropped to the Z-size of the features
+    z_crops = _z_crops(encoder_settings, feature_settings) if tridimensional_mode else [0] * len(encoder_settings)
+    for d, crop in enumerate(z_crops):
+        if crop > 0 and d not in skip_omit:
+            residuals[d] = Cropping3D(((crop, crop), (0, 0), (0, 0)), name=f"encoder{d}_res_crop")(residuals[d])
     for d in range(len(decoder_settings)-1, -1, -1):
         up=decoder_block(up, None if d in skip_omit else residuals[d], decoder_settings[d], downsample_size[d], d, def_l2_reg=l2_reg, def_activation=activation, def_normalization=normalization, norm_window_size=norm_window_size, def_normalization_scope=normalization_scope, tridimensional_mode=tridimensional_mode)
 
@@ -400,10 +547,7 @@ def get_unet(n_classes, n_inputs=1, n_input_channels=1, encoder_settings = ENCOD
 def encoder_block(input, parameters, l_idx, total_layers, def_l2_reg:float=1e-4, def_activation="dscrelu32", def_normalization:str="batch_norm", norm_window_size=None, def_normalization_scope:str="all", tridimensional_mode:bool=False):
     Conv, _, MaxPool = _get_layers(tridimensional_mode)
     x = input
-    if _is_downsampling(parameters[-1].get("downscale", 1)):
-        res_idx = len(parameters) - 1 if parameters[-1].get("maxpool", False) else len(parameters) - 2
-    else:
-        res_idx = -1
+    res_idx = _residual_op_index(parameters)
     # Select which (non-residual) convs get a norm layer, per normalization_scope.
     non_res = [i for i in range(len(parameters)) if i != res_idx]
     if def_normalization_scope in ("none", "no_norm"):  # no normalization anywhere
@@ -427,7 +571,12 @@ def encoder_block(input, parameters, l_idx, total_layers, def_l2_reg:float=1e-4,
         assert not _is_downsampling(downsample) or i == len(parameters)-1, "downscale > 1 must be on last convolution"
         l2_reg = params.get("l2_reg", def_l2_reg)
         ker_reg, bias_reg = get_regularizers(l2_reg)
-        x = Conv(filters=params["filters"], kernel_size=params.get("kernel_size", 3), padding='same',
+        kernel_size = params.get("kernel_size", 3)
+        z_valid = params.get("z_valid", False) and kernel_size[0] > 1
+        if z_valid: # same padding along Y and X only (as performed by tensorflow when size is a multiple of stride)
+            pad = [max(0, k - s) for k, s in zip(kernel_size[1:], [1, 1] if maxpool else _ds_per_axis(downsample, 3)[1:])]
+            x = ZeroPadding3D(((0, 0),) + tuple((p // 2, p - p // 2) for p in pad), name=name+"_pad")(x)
+        x = Conv(filters=params["filters"], kernel_size=kernel_size, padding='valid' if z_valid else 'same',
                    kernel_initializer=get_kernel_initializer(activation),
                    kernel_regularizer=ker_reg, bias_regularizer=bias_reg,
                    activation=None if use_norm else activation, strides = 1 if maxpool else downsample,
@@ -440,7 +589,7 @@ def encoder_block(input, parameters, l_idx, total_layers, def_l2_reg:float=1e-4,
         if _is_downsampling(downsample) and maxpool:
             x = MaxPool(pool_size = downsample, name=f"encoder{l_idx}_mp")(x)
     downsample = parameters[-1].get("downscale", 1)
-    if _is_downsampling(downsample):
+    if l_idx < total_layers: # encoder level. no axis is down-sampled if none can be divided by two
         return x, res, downsample
     else:
         return x
@@ -469,7 +618,12 @@ def decoder_block(input, residual, params, stride, l_idx, def_l2_reg:float=1e-4,
         else:  # "resample": norm only the up-conv (no up-conv -> no norm in this block)
             norm_op2 = False
     if has_up:
-        x = ConvTranspose(params["filters"], kernel_size=[s * 2 for s in stride], strides=stride, padding='same',
+        # 3D: no extent along axes that are not up-sampled, otherwise planes would be mixed with only one of their neighbors
+        # valid padding along Z: no overlap between up-sampled blocks, as there would be border effects
+        up_kernel = [1 if tridimensional_mode and s == 1 else s * 2 for s in stride]
+        if params.get("z_valid", False):
+            up_kernel[0] = stride[0]
+        x = ConvTranspose(params["filters"], kernel_size=up_kernel, strides=stride, padding='same',
                              kernel_initializer=get_kernel_initializer(activation),
                              kernel_regularizer=ker_reg, bias_regularizer=bias_reg,
                              activation=None if norm_up else activation, name=f"decoder{l_idx}_upConv")(input)
